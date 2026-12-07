@@ -327,6 +327,8 @@ struct SunCS4231State {
      * the driver at the right moment regardless of when the audio
      * backend actually consumes the data. */
     QEMUTimer *completion_timer;
+    int64_t last_playback_irq_ns;
+    bool pace_pcm_refill;
     int current_sample_rate;
 
     /* Auto-calibration simulation counter */
@@ -701,6 +703,7 @@ static void suncs4231_completion_timer_cb(void *opaque)
         return;
     }
 
+    state->last_playback_irq_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     /* Signal buffer completion — PBC is 0, buffer fully consumed */
     state->apc_csr |= APC_CSR_PM;    /* play pipe empty */
     state->apc_csr |= APC_CSR_PMI;   /* play pipe empty interrupt */
@@ -762,8 +765,16 @@ static void suncs4231_start_playback(SunCS4231State *state)
     duration_ns = (int64_t)state->playback_byte_count *
                   NANOSECONDS_PER_SECOND /
                   MAX(state->audio_byte_rate, 1);
-    timer_mod(state->completion_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + duration_ns);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (state->pace_pcm_refill && state->last_playback_irq_ns) {
+        const int64_t elapsed = now - state->last_playback_irq_ns;
+        /* Absorb the guest's short refill interval into this buffer's
+         * playback period. A gap of a whole period starts a new stream. */
+        if (elapsed > 0 && elapsed < duration_ns) {
+            duration_ns -= MIN(elapsed, duration_ns / 4);
+        }
+    }
+    timer_mod(state->completion_timer, now + duration_ns);
 }
 
 static void suncs4231_stop_playback(SunCS4231State *state)
@@ -1203,6 +1214,7 @@ static void suncs4231_reset(DeviceState *device)
     SunCS4231State *state = SUN_CS4231(device);
 
     /* Stop any active DMA */
+    state->last_playback_irq_ns = 0;
     state->playback_dma_active = false;
     state->audio_bytes_available = 0;
 
@@ -1290,6 +1302,7 @@ static void suncs4231_init(Object *object)
     sysbus_init_irq(sysbus_device, &state->codec_irq);
 
     /* DMA completion timer */
+    state->pace_pcm_refill = g_getenv("QEMU_PCM_REFILL_PACING") != NULL;
     state->completion_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                             suncs4231_completion_timer_cb, state);
 

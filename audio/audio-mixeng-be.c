@@ -589,8 +589,13 @@ static int audio_is_timer_needed(AudioMixengBackend *s)
 static void audio_reset_timer(AudioMixengBackend *s)
 {
     if (audio_is_timer_needed(s)) {
-        timer_mod_anticipate_ns(s->ts,
-            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->period_ticks);
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t next = now + s->period_ticks;
+        if (g_getenv("QEMU_PCM_PHASE_TIMER") && s->period_ticks > 0) {
+            /* Keep polling on the virtual-clock cadence after a late tick. */
+            next -= now % s->period_ticks;
+        }
+        timer_mod_anticipate_ns(s->ts, next);
         if (!s->timer_running) {
             s->timer_running = true;
             s->timer_last = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
